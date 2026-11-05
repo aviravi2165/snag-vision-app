@@ -231,10 +231,82 @@ function extractFileUrl(results) {
     return url;
 }
 
+// /osc/state: what the camera is doing right now (_captureStatus) and anything
+// stopping it from shooting (_cameraError, batteryLevel 0..1).
+export async function getCameraState() {
+    const r = await post('/osc/state', {});
+    return r?.state || {};
+}
+
+// Camera-side conditions that make takePicture a "disabled command", in words a
+// field worker can act on. null = nothing blocking.
+const CAMERA_ERROR_TEXT = {
+    NO_MEMORY: 'Camera storage is full — delete photos on the camera or swap the card',
+    FILE_NUMBER_OVER: 'Camera has reached its file limit — delete photos on the camera',
+    WRITING_DATA: 'Camera is still saving the last photo — try again in a moment',
+    BATTERY_HIGH_TEMPERATURE: 'Camera battery is too hot — let it cool down',
+    TEMPERATURE_HIGH: 'Camera is too hot — let it cool down',
+    NO_DATE_SETTING: "Camera clock isn't set — set the date on the camera",
+};
+
+function blockingProblem(state) {
+    for (const code of state._cameraError || []) {
+        if (CAMERA_ERROR_TEXT[code]) return CAMERA_ERROR_TEXT[code];
+    }
+    if (typeof state.batteryLevel === 'number' && state.batteryLevel <= 0.05) {
+        return 'Camera battery is almost empty — charge or swap it';
+    }
+    return null;
+}
+
+// The camera only accepts a shot when it's idle. Right after a capture it spends
+// a few seconds "converting" (stitching), and its own screen can also start a
+// self-timer or interval mode — wait for idle rather than firing into that.
+async function waitUntilIdle(timeoutMs = 15000) {
+    const start = Date.now();
+    for (;;) {
+        const state = await getCameraState();
+        const problem = blockingProblem(state);
+        if (problem) throw new Error(problem);
+        const status = state._captureStatus;
+        if (!status || status === 'idle') return;
+        if (Date.now() - start > timeoutMs) {
+            throw new Error(`Camera is busy (${status}) — wait for it to finish, then try again`);
+        }
+        await new Promise((r) => setTimeout(r, 800));
+    }
+}
+
 // Fires the shutter, polls camera until the stitched photo is ready,
 // returns the camera-hosted file URL (NOT local yet — see downloadToLocal).
+//
+// "Connected" was only ever checked once, at Connect time. Minutes later the
+// camera may have gone to sleep and back, been switched to video on its own
+// touchscreen, or still be stitching the previous shot — and the camera then
+// rejects takePicture as a "disabled command". So every shot re-checks state
+// and re-asserts photo mode first, and a disabled-command reply gets one
+// re-prepare-and-retry before giving up with the camera's actual reason.
 export async function takePicture({ pollMs = 1000, timeoutMs = 20000 } = {}) {
-    const exec = await post('/osc/commands/execute', { name: 'camera.takePicture' });
+    await waitUntilIdle();
+    await prepareImageMode();
+
+    let exec;
+    try {
+        exec = await post('/osc/commands/execute', { name: 'camera.takePicture' });
+    } catch (e) {
+        if (e.oscCode !== 'disabledCommand') throw e;
+        await waitUntilIdle();
+        await prepareImageMode();
+        try {
+            exec = await post('/osc/commands/execute', { name: 'camera.takePicture' });
+        } catch (e2) {
+            if (e2.oscCode !== 'disabledCommand') throw e2;
+            const state = await getCameraState().catch(() => ({}));
+            throw new Error(blockingProblem(state)
+                || "Camera won't take a photo right now — check its screen is on the main shooting view "
+                 + '(not video, a menu or playback), then tap Reset camera connection and reconnect');
+        }
+    }
     if (exec.state === 'error') throw new Error(exec.error?.message || 'Camera error');
     if (exec.state === 'done') return extractFileUrl(exec.results);
 
